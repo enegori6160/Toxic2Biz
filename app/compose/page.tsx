@@ -201,7 +201,7 @@ export default function ComposePage() {
             <dl className="space-y-2 text-sm">
               <div>
                 <dt className="font-semibold">期限</dt>
-                <dd>{result.extracted.deadline ?? 'null'}</dd>
+                <dd>{result.extracted.deadline ?? '-'}</dd>
               </div>
               <div>
                 <dt className="font-semibold">依頼</dt>
@@ -217,7 +217,15 @@ export default function ComposePage() {
               </div>
             </dl>
           </article>
-          {result.fallbackUsed && <p className="text-sm text-amber-700 md:col-span-2">LLM応答に失敗したためテンプレートフォールバックで生成しました。</p>}
+          {result.fallbackUsed ? (
+            <p className="text-sm text-amber-700 md:col-span-2">
+              {result.fallbackReason === 'no_llm'
+                ? 'LLMが未設定のため、簡易テンプレートで整形しました（言い換えは行われません）。'
+                : 'LLMの呼び出しに失敗したため、簡易テンプレートで整形しました。Ollama が起動しているか、モデルが取得済みか確認してください。'}
+            </p>
+          ) : (
+            result.model && <p className="text-xs text-slate-500 md:col-span-2">生成モデル: {result.model}</p>
+          )}
         </section>
       )}
     </main>

@@ -18,21 +18,28 @@
 - 各出力のコピー機能
 
 ## 変換ロジック
-2段階で実装しています。
+LLM に1回だけ問い合わせ、送信用文章・要点・抽出フィールド（`facts, requests, deadline, risks, questions, sentiment`）をまとめて JSON で返させます。
+（ローカル CPU 推論でも待ち時間を抑えるため、抽出と生成を1回の呼び出しにまとめています）
 
-1. **抽出フェーズ**
-   - LLM へ抽出専用プロンプトを送り、JSONを返却させます
-   - スキーマ: `goal, audience, tone, facts, requests, deadline, risks, questions, sentiment`
+制約: 罵倒語・口癖の除去、意味を変えない、推測で断定しない、期限/依頼/困りごとを残す、プレースホルダーを書かない。
 
-2. **生成フェーズ**
-   - 生成専用プロンプトで送信用文章と要点を作成
-   - 罵倒語削除、断定回避、期限/依頼/困りごとの保持を制約化
+### LLM の切り替え
+| `LLM_PROVIDER` | 既定モデル | 必要なもの |
+|---|---|---|
+| `ollama`（デフォルト） | `hf.co/elyza/Llama-3-ELYZA-JP-8B-GGUF:Q4_K_M`（日本語版 Llama 3） | Ollama の起動 |
+| `openai` | `gpt-4o-mini` | `OPENAI_API_KEY` |
+
+モデルは `LLM_MODEL`、接続先は `LLM_BASE_URL` で上書きできます（`.env.example` 参照）。
 
 ### フォールバック
-OpenAI API が未設定・失敗時は、LLMなしのテンプレート整形に自動フォールバックします。
+LLM が使えない（OpenAI キー未設定・Ollama 未起動・モデル未取得・応答の解析失敗）ときは、正規表現ベースの簡易テンプレート整形に自動で切り替わります。こちらは言い換えを行わないため品質は限定的です。
 
 ## セットアップ
 ```bash
+# 1. ローカル LLM（デフォルト）を使う場合: Ollama をインストールしてモデルを取得（約4.9GB）
+ollama pull hf.co/elyza/Llama-3-ELYZA-JP-8B-GGUF:Q4_K_M
+
+# 2. アプリ起動
 npm install
 npm run dev
 ```
@@ -40,13 +47,16 @@ npm run dev
 ブラウザで `http://localhost:3000` を開いてください。
 
 ## 環境変数
-`.env.local` を作成:
+`.env.example` を `.env.local` にコピーして編集します。何も設定しなければ Ollama + 日本語 Llama で動きます。
+
+OpenAI を使う場合:
 
 ```bash
+LLM_PROVIDER=openai
 OPENAI_API_KEY=your_api_key_here
 ```
 
-未設定でもアプリは動作し、テンプレートフォールバックで変換します。
+GPU のない PC では、ローカル推論は1回の変換に数十秒かかります。
 
 ## 対応ブラウザ注意（Web Speech API）
 - 音声認識は Web Speech API 依存です

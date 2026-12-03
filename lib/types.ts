@@ -19,4 +19,8 @@ export type TransformResult = {
   keyPoints: string[];
   extracted: ExtractedPayload;
   fallbackUsed: boolean;
+  /** no_llm: LLM 未設定 / llm_error: LLM 呼び出し・解析に失敗 */
+  fallbackReason?: 'no_llm' | 'llm_error';
+  /** 生成に使ったモデル名（フォールバック時は null） */
+  model?: string | null;
 };

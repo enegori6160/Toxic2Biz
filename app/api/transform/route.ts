@@ -1,67 +1,74 @@
-import OpenAI from 'openai';
 import { NextResponse } from 'next/server';
+import { llmClient, llmConfig } from '@/lib/llm';
 import { basicExtract, renderTemplate } from '@/lib/transform';
-import type { Audience, ExtractedPayload, Tone, UseCase } from '@/lib/types';
+import type { Audience, ExtractedPayload, Tone, TransformResult, UseCase } from '@/lib/types';
 
-const client = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
+const USE_CASE_GUIDE: Record<UseCase, string> = {
+  report_to_boss: '上司への報告（進捗 / 完了予定 / 相談）',
+  instruct_junior: '後輩への指示（依頼 / 期限 / 優先度）',
+  warn_junior: '後輩への注意（事実 → 影響 → 期待 → 次アクション）'
+};
 
-const extractPrompt = (inputText: string, useCase: UseCase, audience: Audience, tone: Tone) => `
-あなたは感情的な文章から業務要件を抽出するアシスタントです。
-必ずJSONのみを返してください。
+const buildPrompt = (inputText: string, useCase: UseCase, audience: Audience, tone: Tone) => `
+次の「入力」は、感情的・口語的に話された社内連絡の下書きです。
+これを${audience}へそのまま送れるビジネス文に書き換え、要件も抽出してください。
+
+用途: ${USE_CASE_GUIDE[useCase]}
+相手: ${audience}
+トーン: ${tone}
 
 制約:
-- 誹謗中傷や攻撃語は除去する
-- 推測で断定しない
-- 期限/依頼/困りごとを優先して残す
+- 罵倒語・攻撃的な表現・口癖（まあ、マジで、とりあえず 等）は取り除く
+- 入力の意味を変えない。書かれていない事実・日付・理由・相談事項を足さない（推測で断定しない）
+- 用途の観点は、入力に該当する内容があるものだけ使う
+- 期限・依頼・困りごとは必ず残す
+- message は1〜5行。同じ内容を繰り返さない。「依頼は」「困りごとは」のような見出し語を文中に書かず、自然な文章にする
+- 件名・宛名・署名・「〇〇」のようなプレースホルダーは書かない
+- 該当がない項目は空配列、期限がなければ null
 
 入力:
-- useCase: ${useCase}
-- audience: ${audience}
-- tone: ${tone}
-- text: ${inputText}
+${inputText}
 
-返却JSON schema:
-{
-  "goal": "string",
-  "audience": "上司|同僚|後輩",
-  "tone": "硬い|普通|柔らかい",
-  "facts": ["string"],
-  "requests": ["string"],
-  "deadline": "string or null",
-  "risks": ["string"],
-  "questions": ["string"],
-  "sentiment": ["string"]
-}
-`;
-
-const generationPrompt = (useCase: UseCase, extracted: ExtractedPayload) => `
-あなたはビジネス文作成アシスタントです。
-抽出JSONを使い、短く明確に出力してください。
-
-ユースケース: ${useCase}
-制約:
-- 1〜5行
-- 主語/目的/期限/次アクションを明確化
-- 原因不明の断定をしない
-- 期限・依頼・困りごとは必ず残す
-
-JSON:
-${JSON.stringify(extracted, null, 2)}
-
-返却JSON:
+次のJSONだけを返してください:
 {
   "message": "送信用文章",
-  "keyPoints": ["要点1", "要点2", "要点3"]
+  "keyPoints": ["要点（3〜6個）"],
+  "facts": ["事実"],
+  "requests": ["依頼事項"],
+  "deadline": "期限 または null",
+  "risks": ["リスク・困りごと"],
+  "questions": ["確認事項"],
+  "sentiment": ["入力に含まれる感情"]
 }
 `;
 
+type LlmOutput = Partial<Omit<ExtractedPayload, 'goal' | 'audience' | 'tone'>> & {
+  message?: string;
+  keyPoints?: string[];
+};
+
 const safeJsonParse = <T,>(value: string): T | null => {
+  const body = value.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
   try {
-    return JSON.parse(value) as T;
+    return JSON.parse(body) as T;
   } catch {
-    return null;
+    const hit = body.match(/\{[\s\S]*\}/);
+    if (!hit) return null;
+    try {
+      return JSON.parse(hit[0]) as T;
+    } catch {
+      return null;
+    }
   }
 };
+
+// ローカルモデルは空配列の代わりに「特にありません」等を入れがちなので除外する
+const EMPTY_ANSWER = /^(特に)?(なし|無し|ありません|ない|不明|null|none|-)[。.]?$/i;
+
+const strings = (v: unknown): string[] =>
+  Array.isArray(v)
+    ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '' && !EMPTY_ANSWER.test(x.trim()))
+    : [];
 
 export async function POST(req: Request) {
   const { inputText, useCase, audience, tone } = (await req.json()) as {
@@ -76,48 +83,55 @@ export async function POST(req: Request) {
   }
 
   const fallbackExtracted = basicExtract(inputText, useCase, audience, tone);
+  const fallback = (reason: NonNullable<TransformResult['fallbackReason']>): TransformResult => ({
+    ...renderTemplate(useCase, fallbackExtracted),
+    fallbackUsed: true,
+    fallbackReason: reason,
+    model: null
+  });
 
-  if (!client) {
-    return NextResponse.json({ ...renderTemplate(useCase, fallbackExtracted), fallbackUsed: true });
+  if (!llmClient) {
+    return NextResponse.json(fallback('no_llm'));
   }
 
   try {
-    const extraction = await client.chat.completions.create({
-      model: 'gpt-4o-mini',
-      temperature: 0.1,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: '与えられた文章から要件を抽出し、JSONのみ返してください。' },
-        { role: 'user', content: extractPrompt(inputText, useCase, audience, tone) }
-      ]
-    });
-
-    const extracted = safeJsonParse<ExtractedPayload>(extraction.choices[0]?.message?.content ?? '') ?? fallbackExtracted;
-
-    const generation = await client.chat.completions.create({
-      model: 'gpt-4o-mini',
+    const completion = await llmClient.chat.completions.create({
+      model: llmConfig.model,
       temperature: 0.2,
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: '業務連絡文をJSONで返してください。' },
-        { role: 'user', content: generationPrompt(useCase, extracted) }
+        { role: 'system', content: 'あなたは日本語のビジネス文作成アシスタントです。指定されたJSONのみを返します。' },
+        { role: 'user', content: buildPrompt(inputText, useCase, audience, tone) }
       ]
     });
 
-    const generated =
-      safeJsonParse<{ message: string; keyPoints: string[] }>(generation.choices[0]?.message?.content ?? '') ?? null;
-
-    if (!generated?.message) {
-      return NextResponse.json({ ...renderTemplate(useCase, extracted), fallbackUsed: true });
+    const out = safeJsonParse<LlmOutput>(completion.choices[0]?.message?.content ?? '');
+    if (!out?.message?.trim()) {
+      return NextResponse.json(fallback('llm_error'));
     }
 
-    return NextResponse.json({
-      message: generated.message,
-      keyPoints: Array.isArray(generated.keyPoints) ? generated.keyPoints.slice(0, 6) : [],
+    const extracted: ExtractedPayload = {
+      goal: fallbackExtracted.goal,
+      audience,
+      tone,
+      facts: strings(out.facts),
+      requests: strings(out.requests),
+      deadline: typeof out.deadline === 'string' && out.deadline.trim() && out.deadline !== 'null' ? out.deadline : null,
+      risks: strings(out.risks),
+      questions: strings(out.questions),
+      sentiment: strings(out.sentiment)
+    };
+
+    const result: TransformResult = {
+      message: out.message.trim(),
+      keyPoints: strings(out.keyPoints).slice(0, 6),
       extracted,
-      fallbackUsed: false
-    });
-  } catch {
-    return NextResponse.json({ ...renderTemplate(useCase, fallbackExtracted), fallbackUsed: true });
+      fallbackUsed: false,
+      model: llmConfig.model
+    };
+    return NextResponse.json(result);
+  } catch (e) {
+    console.error(`[transform] LLM call failed (${llmConfig.provider}/${llmConfig.model}):`, e instanceof Error ? e.message : e);
+    return NextResponse.json(fallback('llm_error'));
   }
 }

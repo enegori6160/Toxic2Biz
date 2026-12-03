@@ -4,10 +4,23 @@ const BAN_WORDS = ['バカ', '死ね', 'クソ', '無能', '最悪'];
 
 const unique = (items: string[]) => [...new Set(items.map((i) => i.trim()).filter(Boolean))];
 
-const sanitize = (text: string) => BAN_WORDS.reduce((acc, bad) => acc.replaceAll(bad, ''), text).trim();
+// 口癖・つなぎ言葉（ビジネス文に不要なもの）
+const FILLERS = ['マジで', 'まじで', 'ガチで', 'とりあえず', 'まあ', 'まぁ'];
+
+const sanitize = (text: string) =>
+  [...BAN_WORDS, ...FILLERS]
+    .reduce((acc, word) => acc.replaceAll(word, ''), text)
+    // 語尾の「〜わ」「〜じゃん」などを落とす
+    .replace(/(わ|ぜ|よな|じゃん)(?=[。！!？?\n]|$)/gm, '')
+    // 削除で生じた先頭・連続の読点を整理
+    .replace(/^[\s、,]+/gm, '')
+    .replace(/、{2,}/g, '、')
+    .trim();
 
 const parseDeadline = (text: string): string | null => {
-  const hit = text.match(/(\d+\s*(日後|時間後|週後)|明日|今日|来週|\d{1,2}\/\d{1,2})/);
+  const hit = text.match(
+    /(\d{1,2}月\d{1,2}日|\d{1,2}\/\d{1,2}|\d+\s*(?:日|時間|週間?|か月|ヶ月)(?:後|以内)?|明後日|明日|今日|本日|今週中?|来週|月末)/
+  );
   return hit?.[0] ?? null;
 };
 
@@ -24,7 +37,7 @@ export const basicExtract = (
     .filter(Boolean);
 
   const deadline = parseDeadline(cleaned);
-  const requests = segments.filter((s) => /(お願い|依頼|して|確認|対応|ください)/.test(s));
+  const requests = segments.filter((s) => /(お願い|依頼|してほしい|して欲しい|してください|して下さい|ください|対応して|確認して)/.test(s));
   const risks = segments.filter((s) => /(遅れ|問題|懸念|間に合わ|厳しい|困)/.test(s));
   const questions = segments.filter((s) => /(でしょうか|ますか|確認して|教えて)/.test(s));
 
